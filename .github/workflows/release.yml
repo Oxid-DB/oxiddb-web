@@ -1,0 +1,251 @@
+# Release @oxiddb/web to npm from a version tag.
+#
+#   push tag vX.Y.Z[-pre]   on a commit reachable from origin/main
+#     guard  -> test (unit [+ live if OXD_INTEGRATION]) -> publish (env: npm)
+#            -> github-release
+#
+# workflow_dispatch rehearses an existing tag. With dry_run=true (the default)
+# it runs guard + test and STOPS: nothing is published, no release is created.
+#
+# Auth: npm Trusted Publishing (OIDC, `id-token: write`) is the intended path.
+# An `NPM_TOKEN` secret in the `npm` environment is honoured as a bootstrap
+# fallback only (npm cannot configure a trusted publisher for a package that
+# does not exist yet) and should be deleted after the first publish.
+# NPM_PUBLISH safety switch: unless the repository variable NPM_PUBLISH is
+# exactly 'true', every run is a dry run (all gates + pack, no upload, no GitHub
+# release). `make release-live` pushes v* tags fleet-wide; this keeps such a tag
+# from publishing before the repo is deliberately armed.
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to release, e.g. v0.9.23
+        required: true
+        type: string
+      dry_run:
+        description: Rehearse only (never publishes)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      npm-tag: ${{ steps.v.outputs.npm_tag }}
+      dry-run: ${{ steps.v.outputs.dry_run }}
+    steps:
+      - name: Resolve tag
+        id: t
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          DRY: ${{ inputs.dry_run }}
+          NPM_PUBLISH: ${{ vars.NPM_PUBLISH }}
+        run: |
+          if [ "$EVENT" = "push" ]; then
+            [ "$REF_TYPE" = "tag" ] || { echo "::error::not a tag push"; exit 1; }
+            tag="$REF_NAME"; dry=false
+          else
+            tag="$INPUT_TAG"; dry="${DRY:-true}"
+          fi
+          if [ "$dry" != "true" ] && [ "${NPM_PUBLISH:-}" != "true" ]; then
+            echo "::notice::repo variable NPM_PUBLISH is not 'true': dry run only, nothing is published"
+            dry=true
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$dry" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.t.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate tag, ancestry and version
+        id: v
+        env:
+          TAG: ${{ steps.t.outputs.tag }}
+          DRY: ${{ steps.t.outputs.dry_run }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          # Strict SemVer 2.0.0 (no build metadata: npm drops it from versions).
+          re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
+          [[ "$TAG" =~ $re ]] || { echo "::error::tag '$TAG' is not strict semver vMAJOR.MINOR.PATCH[-PRERELEASE]"; exit 1; }
+          version="${TAG#v}"
+
+          sha="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          if [ "$EVENT" = "push" ] && [ "$sha" != "$GITHUB_SHA" ]; then
+            echo "::error::tag $TAG resolves to $sha but the event is for $GITHUB_SHA"; exit 1
+          fi
+          git rev-parse --verify -q origin/main >/dev/null || { echo "::error::origin/main not found"; exit 1; }
+          git merge-base --is-ancestor "$sha" origin/main || {
+            echo "::error::tag $TAG ($sha) is not reachable from origin/main. Merge the release commit to main, then tag it there. (scripts/release.sh tags whatever branch is checked out — currently develop.)"
+            exit 1
+          }
+
+          pkg="$(node -p 'require("./package.json").version')"
+          name="$(node -p 'require("./package.json").name')"
+          [ "$name" = "@oxiddb/web" ] || { echo "::error::package.json name is '$name', expected @oxiddb/web"; exit 1; }
+          [ "$pkg" = "$version" ] || { echo "::error::package.json version $pkg != tag $version"; exit 1; }
+          src="$(sed -nE 's/^export const SDK_VERSION = "([^"]+)";.*/\1/p' src/config.ts)"
+          [ "$src" = "$version" ] || { echo "::error::src/config.ts SDK_VERSION '$src' != tag $version (it is sent in the User-Agent)"; exit 1; }
+          lock="$(node -p 'const l=require("./package-lock.json"); [l.version, (l.packages||{})[""]?.version].join(" ")')"
+          for v in $lock; do
+            [ "$v" = "$version" ] || echo "::warning::package-lock.json declares version $v (expected $version). Not shipped, but fix upstream."
+          done
+
+          if [[ "$version" == *-* ]]; then pre=true; npm_tag=next; else pre=false; npm_tag=latest; fi
+          {
+            echo "tag=$TAG"
+            echo "version=$version"
+            echo "prerelease=$pre"
+            echo "npm_tag=$npm_tag"
+            echo "dry_run=$DRY"
+          } >> "$GITHUB_OUTPUT"
+          echo "### @oxiddb/web $version (dist-tag: $npm_tag, dry-run: $DRY)" >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    needs: guard
+    uses: ./.github/workflows/test.yml
+    with:
+      sdk-ref: refs/tags/${{ needs.guard.outputs.tag }}
+      # The fleet is version-locked: the engine is tagged v<pin> by the control
+      # plane's release step. Contract fixtures ship inside this tag
+      # (testdata/contract, written by `make sync`), so they match by construction.
+      engine-ref: ${{ needs.guard.outputs.tag }}
+      integration: ${{ vars.OXD_INTEGRATION == 'true' }}
+      upload-package: true
+    secrets:
+      ENGINE_REPO_TOKEN: ${{ secrets.ENGINE_REPO_TOKEN }}
+
+  publish:
+    # `test` is one reusable call: it succeeds only if unit passed AND the live
+    # tier passed or was skipped (OXD_INTEGRATION unset).
+    needs: [guard, test]
+    if: needs.guard.outputs.dry-run != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@oxiddb/web/v/${{ needs.guard.outputs.version }}
+    permissions:
+      contents: read
+      id-token: write # npm Trusted Publishing (OIDC) + provenance
+    steps:
+      - name: Download tested package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: pkg
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          # No registry-url: it writes an .npmrc with a placeholder token that
+          # would shadow OIDC. The default registry is registry.npmjs.org.
+
+      - name: npm CLI >= 11.5.1 (trusted publishing)
+        run: |
+          npm install -g npm@11 --no-audit --no-fund
+          v="$(npm --version)"
+          node -e 'const [a,b,c]=process.argv[1].split(".").map(Number); process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$v" \
+            || { echo "::error::npm $v is too old for trusted publishing (need >= 11.5.1)"; exit 1; }
+          echo "npm $v"
+
+      - name: Verify artifact checksum
+        working-directory: pkg
+        run: sha256sum -c SHA256SUMS
+
+      - name: Publish (idempotent)
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+          NPM_TAG: ${{ needs.guard.outputs.npm-tag }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          # Provenance is automatic under trusted publishing but npm refuses it
+          # for private source repos. On while the repo is public, off before.
+          NPM_CONFIG_PROVENANCE: ${{ github.event.repository.private && 'false' || 'true' }}
+        run: |
+          set -euo pipefail
+          tgz="$(ls pkg/*.tgz)"
+          [ "$(wc -w <<<"$tgz")" = 1 ] || { echo "::error::expected exactly one tarball, got: $tgz"; exit 1; }
+          local_int="sha512-$(openssl dgst -sha512 -binary "$tgz" | base64 -w0)"
+
+          if remote_int="$(npm view "@oxiddb/web@$VERSION" dist.integrity 2>/dev/null)" && [ -n "$remote_int" ]; then
+            if [ "$remote_int" = "$local_int" ]; then
+              echo "::notice::@oxiddb/web@$VERSION is already on npm with identical contents — skipping publish (re-run)."
+              exit 0
+            fi
+            echo "::error::@oxiddb/web@$VERSION already exists on npm with DIFFERENT contents ($remote_int vs $local_int). npm versions are immutable; bump the version."
+            exit 1
+          fi
+
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            echo "::warning::Using NPM_TOKEN (bootstrap fallback). Configure trusted publishing and delete this secret."
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$HOME/.npmrc"
+          fi
+
+          echo "provenance=$NPM_CONFIG_PROVENANCE"
+          npm publish "$tgz" --access public --tag "$NPM_TAG" --ignore-scripts
+
+      - name: Verify on registry
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          for _ in $(seq 1 12); do
+            got="$(npm view "@oxiddb/web@$VERSION" version 2>/dev/null || true)"
+            [ "$got" = "$VERSION" ] && { echo "visible on npm: @oxiddb/web@$got"; npm view "@oxiddb/web@$VERSION" dist-tags license dist.integrity; exit 0; }
+            sleep 10
+          done
+          echo "::error::@oxiddb/web@$VERSION not visible on the registry after 2 minutes"
+          exit 1
+
+  github-release:
+    needs: [guard, test, publish]
+    if: needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download tested package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: pkg
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.guard.outputs.tag }}
+          VERSION: ${{ needs.guard.outputs.version }}
+          PRE: ${{ needs.guard.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" pkg/*.tgz pkg/SHA256SUMS --clobber -R "$GITHUB_REPOSITORY"
+            exit 0
+          fi
+          args=(--verify-tag --generate-notes --title "@oxiddb/web $VERSION")
+          [ "$PRE" = "true" ] && args+=(--prerelease)
+          gh release create "$TAG" pkg/*.tgz pkg/SHA256SUMS -R "$GITHUB_REPOSITORY" "${args[@]}" \
+            --notes "npm: https://www.npmjs.com/package/@oxiddb/web/v/$VERSION"

@@ -1,0 +1,29 @@
+# Push / PR gate for @oxiddb/web. Same checks as the release gate. Contract
+# fixtures come from this repo's own testdata/contract (see
+# .github/actions/contract), so no other repository is read except the
+# optional engine build for the live tier. The live tier runs only when the
+# repository variable OXD_INTEGRATION is 'true' (it needs ENGINE_REPO_TOKEN)
+# and never for fork PRs (they cannot read secrets).
+name: ci
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+    with:
+      engine-ref: ${{ vars.OXD_ENGINE_REF || 'main' }}
+      integration: ${{ vars.OXD_INTEGRATION == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    secrets:
+      ENGINE_REPO_TOKEN: ${{ secrets.ENGINE_REPO_TOKEN }}

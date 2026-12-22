@@ -1,0 +1,72 @@
+{
+  "name": "@oxiddb/web",
+  "version": "0.9.24",
+  "description": "Browser HTTP client for Oxid-DB (neurosymbolic ontology + vector database)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
+    "test": "vitest run test/unit",
+    "test:unit": "vitest run test/unit",
+    "test:contract": "vitest run test/contract",
+    "test:integration": "playwright test",
+    "lint": "eslint src test scripts",
+    "size": "size-limit",
+    "type-diff": "node scripts/type-diff.mjs"
+  },
+  "keywords": [
+    "oxiddb",
+    "ontology",
+    "vector-database",
+    "neurosymbolic",
+    "owl",
+    "reasoner",
+    "http-client",
+    "browser"
+  ],
+  "author": "Vince Brand",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Oxid-DB/oxiddb-web.git"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@eslint/js": "^9.9",
+    "@playwright/test": "^1.48",
+    "@size-limit/preset-small-lib": "^11.1",
+    "@types/node": "^20",
+    "eslint": "^9.9",
+    "globals": "^15.9",
+    "jsdom": "^24.1",
+    "size-limit": "^11.1",
+    "typescript": "^5.4",
+    "typescript-eslint": "^8.4",
+    "vite": "^5.4",
+    "vitest": "^1.6"
+  },
+  "homepage": "https://github.com/Oxid-DB/oxiddb-web#readme",
+  "bugs": {
+    "url": "https://github.com/Oxid-DB/oxiddb-web/issues"
+  }
+}

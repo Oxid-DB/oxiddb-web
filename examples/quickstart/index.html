@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>@oxiddb/web — quickstart</title>
+    <style>
+      body { font: 15px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; }
+      h1 { font-size: 1.3rem; }
+      button { padding: 0.4rem 0.8rem; cursor: pointer; }
+      input { padding: 0.35rem 0.5rem; }
+      #results li { font-family: ui-monospace, monospace; }
+      #status { color: #555; }
+      .warn { background: #fff3cd; border: 1px solid #ffe69c; padding: 0.75rem 1rem; border-radius: 6px; }
+    </style>
+  </head>
+  <body>
+    <h1>@oxiddb/web — quickstart</h1>
+    <p class="warn">
+      <strong>Browser-security note:</strong> this page mutates a database directly
+      from the browser. In production, put auth in front of oxd-server and use CORS
+      allowlisting. Do <strong>not</strong> ship a browser app pointed at an open
+      mutating endpoint.
+    </p>
+
+    <p>
+      <button id="run">Run query (IS-A Beer)</button>
+      <span id="status">idle</span>
+    </p>
+    <ul id="results"></ul>
+
+    <p>
+      <input id="lookup" placeholder="individual IRI" />
+      <button id="lookup-btn">Look up</button>
+    </p>
+
+    <p>
+      <button id="geo">Geo: insert a $geo doc + geoSearch</button>
+      <span id="geo-result"></span>
+    </p>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.DS_Store
+coverage/
+test-results/
+playwright-report/
+examples/quickstart/node_modules/
+examples/quickstart/dist/
+.pw-scratch.db

@@ -1,0 +1,183 @@
+# Reusable test gate for @oxiddb/web. Called by ci.yml (push/PR) and
+# release.yml (tag). Lives only under .github/, which `make sync` never
+# touches, so it survives every re-sync from the engine monorepo.
+#
+# Workspace layout (mirrors the control plane, where these suites are proven):
+#   $GITHUB_WORKSPACE/sdk/          this repo
+#   $GITHUB_WORKSPACE/_contract/    copy of sdk/testdata/contract, made by
+#                                   ./sdk/.github/actions/contract (also sets
+#                                   OXD_CONTRACT_DIR). Nothing is fetched from
+#                                   another repository for it.
+# test/unit/query-builder.test.ts and test/contract/scenarios.test.ts reach
+# `../../../_contract/...` by relative path / static import (no env override),
+# so `_contract` must be a sibling of `sdk/`.
+#
+# The cross-SDK wire-type parity check (`npm run type-diff`) needs the Node SDK
+# checked out next to this one, so it is NOT run here; it is a control-plane
+# gate run locally with both SDKs side by side.
+name: test
+
+on:
+  workflow_call:
+    inputs:
+      sdk-ref:
+        description: Ref of this repo to test (release passes the tag).
+        type: string
+        default: ""
+      engine-ref:
+        description: Ref of the engine repo to build oxd from (integration only).
+        type: string
+        default: main
+      integration:
+        description: Run the live tier (contract replay + Playwright). Needs ENGINE_REPO_TOKEN.
+        type: boolean
+        default: false
+      upload-package:
+        description: Upload the packed tarball as artifact `npm-package`.
+        type: boolean
+        default: false
+    secrets:
+      ENGINE_REPO_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: sdk
+
+jobs:
+  unit:
+    name: unit (node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # engines.node is ">=20", but Node 20 is EOL (2026-04-30). The library
+        # itself targets browsers; Node here only runs the toolchain + jsdom.
+        node: [22, 24]
+    steps:
+      - name: Checkout SDK
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sdk-ref }}
+          path: sdk
+          persist-credentials: false
+
+      - name: Contract fixtures (bundled testdata/contract -> ../_contract)
+        uses: ./sdk/.github/actions/contract
+        with:
+          path: sdk
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: sdk/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck (src)
+        run: npm run typecheck
+
+      - name: Typecheck (tests)
+        run: npm run typecheck:test
+
+      - name: Build (clean)
+        # tsc never deletes outputs for removed sources; start from nothing so
+        # a stale dist/ file cannot be packed.
+        run: |
+          rm -rf dist
+          npm run build
+
+      - name: Unit tests
+        run: npm run test:unit
+
+      - name: Bundle size budget (.size-limit.json)
+        run: npm run size
+
+      - name: Pack
+        id: pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/pkg"
+          npm pack --pack-destination "$RUNNER_TEMP/pkg" --json > "$RUNNER_TEMP/pack.json"
+          name="$(node -p 'require(process.argv[1])[0].filename' "$RUNNER_TEMP/pack.json")"
+          version="$(node -p 'require("./package.json").version')"
+          echo "tarball=$RUNNER_TEMP/pkg/$name" >> "$GITHUB_OUTPUT"
+          bash .github/scripts/check-pack.sh "$RUNNER_TEMP/pkg/$name" "$version"
+          tar -tzf "$RUNNER_TEMP/pkg/$name" | sed 's/^/  /'
+          (cd "$RUNNER_TEMP/pkg" && sha256sum "$name" > SHA256SUMS)
+
+      - name: Lint package metadata (publint)
+        run: npx --yes publint@0.3.25 --strict .
+
+      - name: Upload package
+        if: inputs.upload-package && matrix.node == 24
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: |
+            ${{ runner.temp }}/pkg/*.tgz
+            ${{ runner.temp }}/pkg/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
+  # Live tier: contract replay (vitest, self-spawned oxd) + real-browser
+  # Playwright on Chromium/Firefox/WebKit against the Vite quickstart. Needs an
+  # oxd binary, which today means building the private engine repo.
+  integration:
+    if: inputs.integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout SDK
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sdk-ref }}
+          path: sdk
+          persist-credentials: false
+
+      - name: Contract fixtures (bundled testdata/contract -> ../_contract)
+        id: contract
+        uses: ./sdk/.github/actions/contract
+        with:
+          path: sdk
+
+      - name: Provision oxd
+        uses: ./sdk/.github/actions/setup-oxd
+        with:
+          engine-ref: ${{ inputs.engine-ref }}
+          engine-token: ${{ secrets.ENGINE_REPO_TOKEN }}
+          contract-dir: ${{ steps.contract.outputs.dir }}
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: sdk/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium firefox webkit
+
+      - name: Contract replay
+        run: npm run test:contract
+
+      - name: Playwright (Chromium / Firefox / WebKit)
+        # Ports from the range the control plane reserves for web (lib.sh);
+        # playwright.config.ts refuses to reuse an existing server on purpose.
+        env:
+          OXD_PORT: "17905"
+          APP_PORT: "17906"
+        run: npm run test:integration

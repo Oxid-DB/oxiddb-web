@@ -1,0 +1,9 @@
+[
+  {
+    "name": "@oxiddb/web (full client, min+gzip)",
+    "path": "dist/index.js",
+    "import": "{ OxidWebClient }",
+    "limit": "22 KB",
+    "gzip": true
+  }
+]
